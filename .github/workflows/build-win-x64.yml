@@ -1,0 +1,171 @@
+name: Build Windows x64 (MiniRTC H.265 Fix)
+
+on:
+  push:
+    branches:
+      - "fix/minirtc-h265-quality"
+  workflow_dispatch:
+    inputs:
+      desktop_version:
+        description: "Desktop version (default 1.7.10)"
+        required: false
+        default: "1.7.10"
+        type: string
+      patch:
+        description: "Hotfix patch number (e.g. 1 for v1.7.10-1-YYYYMMDD)"
+        required: false
+        default: "1"
+        type: string
+      use_cuda:
+        description: "Enable CUDA NVENC support (slower build; disable for AMD/Intel hosts)"
+        required: false
+        default: false
+        type: boolean
+      build_portable:
+        description: "Also build Windows x64 portable ZIP"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  XMAKE_MIN_VERSION: "3.1.1"
+  AMD_AMF_SDK_DIR: ${{ github.workspace }}/build/amf-sdk
+  XMAKE_GLOBALDIR: D:\xmake_global
+
+jobs:
+  build-windows-x64:
+    name: Build Windows x64 Installer
+    runs-on: windows-2022
+    env:
+      USE_CUDA: ${{ inputs.use_cuda || false }}
+      BUILD_PORTABLE: ${{ inputs.build_portable || false }}
+    steps:
+      - name: Cache xmake dependencies
+        uses: actions/cache@v5
+        with:
+          path: D:\xmake_global\.xmake\packages
+          key: "${{ runner.os }}-xmake-deps-x64-h265fix-${{ github.run_id }}"
+          restore-keys: |
+            ${{ runner.os }}-xmake-deps-x64-h265fix-
+            ${{ runner.os }}-xmake-deps-intel-
+
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Initialize submodules
+        run: git submodule update --init --recursive
+
+      - name: Apply MiniRTC H.265 quality fix patch
+        shell: pwsh
+        run: |
+          $patchFile = (Resolve-Path "patches/minirtc-h265-quality-fix.patch").Path
+          git -C deps/submodules/minirtc apply --ignore-whitespace --whitespace=nowarn "$patchFile"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C deps/submodules/minirtc diff --stat
+
+      - name: Resolve build version
+        shell: pwsh
+        run: |
+          $base = "${{ inputs.desktop_version }}"
+          if ([string]::IsNullOrWhiteSpace($base)) {
+            $base = "1.7.10"
+          }
+          $base = $base.TrimStart('v')
+          $patch = "${{ inputs.patch }}"
+          if ([string]::IsNullOrWhiteSpace($patch)) {
+            $patch = "1"
+          }
+          $tz = [System.TimeZoneInfo]::FindSystemTimeZoneById("China Standard Time")
+          $dateStr = [System.TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::UtcNow, $tz).ToString("yyyyMMdd")
+          if ($patch -ne "0") {
+            $versionNum = "v${base}-${patch}-${dateStr}"
+          } else {
+            $versionNum = "v${base}-${dateStr}"
+          }
+          echo "VERSION_NUM=$versionNum" >> $env:GITHUB_ENV
+          Write-Host "Resolved Windows x64 build version: $versionNum"
+
+      - name: Ensure minimum Xmake version
+        uses: ./.github/actions/ensure-xmake
+        with:
+          minimum-version: ${{ env.XMAKE_MIN_VERSION }}
+
+      - name: Checkout AMD AMF SDK headers
+        uses: actions/checkout@v5
+        with:
+          repository: GPUOpen-LibrariesAndSDKs/AMF
+          ref: ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a # v1.4.35
+          path: build/amf-sdk
+          sparse-checkout: amf/public/include
+          persist-credentials: false
+
+      - name: Prepare CUDA dependencies
+        if: env.USE_CUDA == 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          xmake repo -u
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake create cuda
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location cuda
+          xmake g --theme=plain
+          xmake require -vy '--extra={system=false}' "cuda 12.6.3"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $info = xmake require --info '--extra={system=false}' "cuda 12.6.3"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installed = $info | Select-String '-> installdir:\s*(.+)$' | Select-Object -First 1
+          if (!$installed) { throw "Xmake did not report a CUDA installation directory" }
+          $cudaPath = $installed.Matches[0].Groups[1].Value.Trim()
+          if (!(Test-Path -LiteralPath "$cudaPath\include\cuda.h")) { throw "Missing CUDA headers in $cudaPath" }
+          echo "CUDA_PATH=$cudaPath" >> $env:GITHUB_ENV
+          Write-Host "Resolved CUDA_PATH = $cudaPath"
+          Pop-Location
+
+      - name: Build and package Windows x64 installer
+        shell: pwsh
+        run: |
+          xmake g --theme=plain
+          xmake repo -u
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake f -v -p windows -a x64 -m release `
+            --CROSSDESK_VERSION=$env:VERSION_NUM `
+            --CROSSDESK_PORTABLE=false `
+            --USE_CUDA=$env:USE_CUDA `
+            --AMD_AMF_SDK_DIR=$env:AMD_AMF_SDK_DIR -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake b -vy crossdesk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch x64
+
+      - name: Build and package Windows x64 portable ZIP
+        if: env.BUILD_PORTABLE == 'true'
+        shell: pwsh
+        run: |
+          xmake f -v -p windows -a x64 -m release `
+            --CROSSDESK_VERSION=$env:VERSION_NUM `
+            --CROSSDESK_PORTABLE=true `
+            --USE_CUDA=$env:USE_CUDA `
+            --AMD_AMF_SDK_DIR=$env:AMD_AMF_SDK_DIR -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake b -vy crossdesk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch x64 -Portable
+
+      - name: Upload Windows x64 installer artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-win-x64-${{ env.VERSION_NUM }}
+          path: ${{ github.workspace }}/apps/desktop/scripts/windows/crossdesk-win-x64-${{ env.VERSION_NUM }}.exe
+          if-no-files-found: error
+
+      - name: Upload Windows x64 portable artifact
+        if: env.BUILD_PORTABLE == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-win-x64-portable-${{ env.VERSION_NUM }}
+          path: ${{ github.workspace }}/apps/desktop/scripts/windows/crossdesk-win-x64-portable-${{ env.VERSION_NUM }}.zip
+          if-no-files-found: error

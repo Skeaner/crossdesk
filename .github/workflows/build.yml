@@ -5,6 +5,7 @@ on:
     branches:
       - "**"
       - "!ci/linux-build-image"
+      - "!fix/minirtc-h265-quality"
     tags:
       - "*"
       - "!ios-v*"
@@ -458,6 +459,15 @@ jobs:
 
       - name: Initialize submodules
         run: git submodule update --init --recursive
+
+      - name: Apply MiniRTC H.265 quality fix patch
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $patchFile = (Resolve-Path "patches/minirtc-h265-quality-fix.patch").Path
+          git -C deps/submodules/minirtc apply --ignore-whitespace --whitespace=nowarn "$patchFile"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C deps/submodules/minirtc diff --stat
 
       - name: Ensure minimum Xmake version
         uses: ./.github/actions/ensure-xmake

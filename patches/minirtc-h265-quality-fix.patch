@@ -1,0 +1,204 @@
+diff --git a/src/media/video/encode/amf/amf_video_encoder.cpp b/src/media/video/encode/amf/amf_video_encoder.cpp
+index 197fce8..f5e4adb 100644
+--- a/src/media/video/encode/amf/amf_video_encoder.cpp
++++ b/src/media/video/encode/amf/amf_video_encoder.cpp
+@@ -369,15 +369,35 @@ class AmfVideoEncoder final : public MediaCodec {
+     // intervals, Encode() already forces each IDR and inserts its headers.
+     const int gop = codec_ != VideoCodecType::AV1 && config_.key_frame_interval > 1000
+                         ? 0 : config_.key_frame_interval;
++    const bool screen_content =
++        config_.video_content_type == MiniRtcVideoContentType::ScreenContent;
++    const bool hevc_screen_content =
++        codec_ == VideoCodecType::H265 && screen_content;
++    bool rate_control_set = false;
++    if (hevc_screen_content) {
++      rate_control_set = SetProperty(
++          component, properties_.rate_control,
++          amf_int64(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR));
++    }
+     if (!SetProperty(component, properties_.profile, properties_.profile_value) ||
+-        !SetProperty(component, properties_.rate_control, properties_.cbr) ||
++        (!rate_control_set && !SetProperty(component, properties_.rate_control, properties_.cbr)) ||
+         !SetProperty(component, properties_.bitrate, amf_int64(bitrate)) ||
+         !SetProperty(component, properties_.frame_rate, AMFConstructRate(fps, 1)) ||
+         !SetProperty(component, properties_.frame_size, AMFConstructSize(width, height)) ||
+         !SetProperty(component, properties_.gop, amf_int64(gop)))
+       return false;
+-    if (config_.video_content_type == MiniRtcVideoContentType::ScreenContent)
++    if (screen_content)
+       SetProperty(component, properties_.filler_data, false);
++    if (hevc_screen_content) {
++      if (rate_control_set) {
++        const int peak_bitrate = std::max(bitrate, config_.max_bitrate);
++        SetProperty(component, AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, amf_int64(peak_bitrate));
++      }
++      SetProperty(component, AMF_VIDEO_ENCODER_HEVC_MAX_QP_I, amf_int64(33));
++      SetProperty(component, AMF_VIDEO_ENCODER_HEVC_MAX_QP_P, amf_int64(33));
++      SetProperty(component, AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, false);
++      SetProperty(component, AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, false);
++    }
+     // The capture GPU converter and libyuv's CPU path produce studio-range BT.601.
+     const amf_int64 bt601 = AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;
+     if (!SetProperty(component, properties_.input_color, bt601) ||
+diff --git a/src/media/video/encode/wmf/windows_capture_encoder.cpp b/src/media/video/encode/wmf/windows_capture_encoder.cpp
+index c42619f..d1ea893 100644
+--- a/src/media/video/encode/wmf/windows_capture_encoder.cpp
++++ b/src/media/video/encode/wmf/windows_capture_encoder.cpp
+@@ -175,11 +175,12 @@ class WindowsCaptureEncoder final : public MediaCodec {
+     const auto* frame = raw.NativeFrame();
+     if (w < 2 || h < 2) return;
+     if (!frame || frame->type != MiniRtcNativeVideoFrameD3D11Nv12) {
+-      // Keep the hardware encoder for short cursor-composition gaps. A sustained switch to
+-      // WGC/GDI or a CPU-only output should return to normal backend selection.
++      // Static screen_content intervals and CPU-composited cursor frames are
++      // normal; keep the active capture-adapter encoder (e.g. AMD AMF) unless
++      // the underlying D3D11 capture device is actually lost.
+       if (using_capture_adapter_ &&
+-          Clock::now() - last_texture_ >= std::chrono::seconds(1)) {
+-        LOG_INFO("No D3D11 NV12 capture texture for one second; restoring the default {} encoder",
++          (!observed_device_ || FAILED(observed_device_->GetDeviceRemovedReason()))) {
++        LOG_INFO("D3D11 capture device lost; restoring the default {} encoder",
+                  VideoCodecMime(codec_));
+         observed_device_.Reset();
+         RestoreDefault(w, h);
+@@ -188,7 +189,6 @@ class WindowsCaptureEncoder final : public MediaCodec {
+     }
+     auto* texture = static_cast<ID3D11Texture2D*>(frame->payload.d3d11_nv12.texture);
+     if (!texture) return;
+-    last_texture_ = Clock::now();
+     ComPtr<ID3D11Device> device;
+     texture->GetDevice(&device);
+     if (device.Get() == observed_device_.Get()) return;
+@@ -250,7 +250,7 @@ class WindowsCaptureEncoder final : public MediaCodec {
+   bool using_capture_adapter_ = false;
+   bool using_amf_ = false;
+   using Clock = std::chrono::steady_clock;
+-  Clock::time_point last_texture_{}, retry_default_after_{};
++  Clock::time_point retry_default_after_{};
+ };
+ }  // namespace
+ 
+diff --git a/src/media/video/encode/wmf/wmf_video_encoder.cpp b/src/media/video/encode/wmf/wmf_video_encoder.cpp
+index 3538a3e..5fabc57 100644
+--- a/src/media/video/encode/wmf/wmf_video_encoder.cpp
++++ b/src/media/video/encode/wmf/wmf_video_encoder.cpp
+@@ -425,10 +425,38 @@ class WmfVideoEncoder::Impl : public WmfTransform {
+                   burst_control_.tighter_failed(),
+                   hr == S_OK && actual && !readback_mismatch);
+       LogBufferState(phase, bitrate);
++      if (!initializing && !burst_control_.writes_enabled() &&
++          burst_control_.dynamic_state() ==
++              WmfEncoderBurstControl::DynamicState::Unavailable) {
++        buffer_dynamic_unavailable_ = true;
++        const int floor_bps = ScreenContentStaticBitrateFloor();
++        if (floor_bps > 0 && opening_bitrate_ < floor_bps) {
++          config_.init_bitrate = std::max(config_.init_bitrate, floor_bps);
++          reconfigure_ = true;
++          LOG_INFO("WMF dynamic buffer control unavailable with low initial_bps={}; "
++                   "reopening at >= {} bps",
++                   opening_bitrate_, floor_bps);
++        }
++      }
+       if (!retry) return;
+     }
+   }
+ 
++  int ScreenContentStaticBitrateFloor() const {
++    if (config_.video_content_type != MiniRtcVideoContentType::ScreenContent ||
++        config_.init_width <= 0 || config_.init_height <= 0 ||
++        config_.max_bitrate <= 0) {
++      return 0;
++    }
++    const int64_t pixels =
++        static_cast<int64_t>(config_.init_width) * config_.init_height;
++    const int64_t scaled =
++        static_cast<int64_t>(7'000'000) * pixels / (1920LL * 1080LL);
++    const int floor_bps = static_cast<int>(
++        std::clamp<int64_t>(scaled, 3'000'000, 12'000'000));
++    return std::min(floor_bps, config_.max_bitrate);
++  }
++
+   HRESULT Configure(IMFActivate* activation, ID3D11Device* encoder_device,
+                     bool configure_buffer,
+                     bool* applied_tuning = nullptr,
+@@ -437,6 +465,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
+     const bool has_vendor = SUCCEEDED(activation->GetString(
+         MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, vendor, ARRAYSIZE(vendor), nullptr));
+     const bool is_quick_sync = has_vendor && _wcsicmp(vendor, L"VEN_8086") == 0;
++    const bool is_amd = capture_vendor_ == kAmdAdapterVendorId ||
++                        (has_vendor && _wcsicmp(vendor, L"VEN_1002") == 0);
+     const bool screen_content =
+         config_.video_content_type == MiniRtcVideoContentType::ScreenContent;
+     quick_sync_desktop_ = is_quick_sync && screen_content &&
+@@ -486,6 +516,20 @@ class WmfVideoEncoder::Impl : public WmfTransform {
+     if (FAILED(hr) && hr != E_NOTIMPL) return hr;
+     hr = encoder_.As(&api_);
+     if (FAILED(hr)) return hr;
++    const bool buffer_static_only =
++        is_amd || buffer_dynamic_unavailable_ ||
++        (buffer_control_requested_ &&
++         (api_->IsSupported(&CODECAPI_AVEncCommonBufferSize) != S_OK ||
++          api_->IsModifiable(&CODECAPI_AVEncCommonBufferSize) == S_FALSE));
++    if (screen_content && buffer_static_only) {
++      const int floor_bps = ScreenContentStaticBitrateFloor();
++      if (floor_bps > 0 && config_.init_bitrate < floor_bps) {
++        LOG_INFO("WMF screen_content static bitrate floor: raising initial_bps {} -> {} ({}x{})",
++                 config_.init_bitrate, floor_bps, config_.init_width, config_.init_height);
++        config_.init_bitrate = floor_bps;
++        opening_bitrate_ = config_.init_bitrate;
++      }
++    }
+     hr = SetUint(api_.Get(), CODECAPI_AVEncCommonRateControlMode,
+                  eAVEncCommonRateControlMode_CBR);
+     if (FAILED(hr)) return hr;
+@@ -517,11 +561,13 @@ class WmfVideoEncoder::Impl : public WmfTransform {
+         case MiniRtcVideoDegradationPreference::MaintainFrameRate:
+           break;
+       }
++    } else if (applied_tuning && screen_content) {
++      quality_vs_speed = 60;
+     }
+     const auto set_quality_vs_speed = [&] {
+       const HRESULT result = SetUint(api_.Get(), CODECAPI_AVEncCommonQualityVsSpeed,
+                                      quality_vs_speed);
+-      if (quality_vs_speed > 0 && result == S_OK) *applied_tuning = true;
++      if (applied_tuning && quality_vs_speed > 0 && result == S_OK) *applied_tuning = true;
+       return result;
+     };
+     HRESULT speed_hr = set_quality_vs_speed();
+@@ -601,8 +647,6 @@ class WmfVideoEncoder::Impl : public WmfTransform {
+     if (FAILED(hr)) return hr;
+     hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+     if (FAILED(hr)) return hr;
+-    const bool is_amd = capture_vendor_ == kAmdAdapterVendorId ||
+-                        (has_vendor && _wcsicmp(vendor, L"VEN_1002") == 0);
+     if (!event_reader_ && is_amd) {
+       output_poll_timer_.Attach(CreateWaitableTimerExW(
+           nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+@@ -1430,6 +1474,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
+   std::atomic<bool> hevc_timed_out_{false};
+   bool buffer_initialization_write_attempted_ = false;
+   bool buffer_control_requested_ = false;
++  bool buffer_dynamic_unavailable_ = false;
+   int64_t last_buffer_log_ms_ = -1;
+   int last_buffer_observation_bitrate_ = 0;
+   int last_buffer_request_bitrate_ = 0;
+@@ -1499,6 +1544,7 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config, bool allow_cpu_amf) {
+     impl_->initialized_ = false;
+     impl_->failed_amd_pairs_.clear();
+     impl_->use_driver_buffer_ = false;
++    impl_->buffer_dynamic_unavailable_ = false;
+     impl_->consecutive_hevc_timeouts_ = 0;
+     impl_->hevc_timed_out_ = false;
+     impl_->config_ = bounded;
+@@ -1628,7 +1674,9 @@ int WmfVideoEncoder::SetTargetBitrate(int bitrate) {
+     if (!impl_->bitrate_read_only_) {
+       const HRESULT hr = SetUint(impl_->api_.Get(), CODECAPI_AVEncCommonMeanBitRate,
+                                  bitrate);
+-      if (impl_->quick_sync_desktop_ && hr == S_FALSE) {
++      if (hr == S_FALSE &&
++          (impl_->quick_sync_desktop_ ||
++           impl_->config_.video_content_type == MiniRtcVideoContentType::ScreenContent)) {
+         // The MFT keeps encoding at the previous bitrate on this response.
+         impl_->bitrate_read_only_ = true;
+       } else if (FAILED(hr)) {
